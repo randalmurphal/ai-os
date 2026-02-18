@@ -103,13 +103,13 @@ pub struct DesktopFs {
 }
 ```
 
-### Initialization (called from compositor)
+### Initialization (called from `ai-os-fused`, or compositor in bootstrap mode)
 
 ```rust
 // src/lib.rs
 
-/// Start the FUSE filesystem. Called from the compositor after creating
-/// the ArcSwap and command channel. Returns the BackgroundSession handle.
+/// Start the FUSE filesystem. Called from the sidecar entrypoint after creating
+/// shared state and command channel wiring. Returns the BackgroundSession handle.
 pub fn start_fuse(
     desktop_state: Arc<ArcSwap<DesktopState>>,
     command_tx: calloop::channel::Sender<(DesktopCommand, oneshot::Sender<Result<(), FuseError>>)>,
@@ -171,6 +171,14 @@ Use a counter-based allocator with a bidirectional `HashMap`. Inodes are assigne
 on first `lookup()` and reused for the lifetime of the path. When a path
 disappears (window closed), the inode is released on `forget()`.
 
+**Lock ordering rule (required):** Always acquire locks in this order:
+1) `DesktopState` snapshot (`ArcSwap::load`, no lock held across blocking ops),
+2) `InodeTable.ino_to_entry`,
+3) `InodeTable.lookup_cache`.
+Never hold inode-table write locks while waiting on compositor replies or while
+calling into security/policy code. This prevents AB-BA deadlocks between
+`lookup()/readdir()` and concurrent inode invalidation/forget paths.
+
 ```rust
 // src/inode.rs
 
@@ -204,7 +212,7 @@ pub enum NodeType {
     Directory,
     /// A readable virtual file (e.g., /desktop/windows/42/title)
     ReadFile,
-    /// A read-write virtual file (e.g., /desktop/windows/42/focused)
+    /// A read-write virtual file (e.g., /desktop/windows/42/workspace)
     ReadWriteFile,
     /// A write-only virtual file (e.g., /desktop/windows/42/close)
     WriteOnlyFile,
@@ -446,7 +454,7 @@ fn window_children(has_terminal: bool) -> Vec<(String, NodeType)> {
         ("app-id".into(), NodeType::ReadFile),
         ("geometry".into(), NodeType::ReadFile),
         ("workspace".into(), NodeType::ReadWriteFile),
-        ("focused".into(), NodeType::ReadWriteFile),
+        ("focused".into(), NodeType::WriteOnlyFile),
         ("fullscreen".into(), NodeType::ReadWriteFile),
         ("floating".into(), NodeType::ReadWriteFile),
         ("pid".into(), NodeType::ReadFile),
@@ -826,9 +834,10 @@ impl Filesystem for DesktopFs {
 
 ```rust
     fn access(&self, req: &Request, ino: INodeNo, mask: fuser::AccessFlags, reply: ReplyEmpty) {
-        // Allow stat/readdir for discovery (ARCHITECTURE.md: unregistered
-        // processes can readdir and stat). Reads/writes are checked in
-        // read()/write() handlers.
+        // Allow stat/readdir for discovery in bootstrap mode.
+        // Full-scope mode typically prevents unregistered processes from even
+        // reaching the mount via runtime namespace isolation. Reads/writes are
+        // always checked in read()/write() handlers.
         let _ = (req, ino, mask);
         reply.ok();
     }
@@ -944,7 +953,6 @@ fn read_window(state: &DesktopState, segs: &[&str]) -> Result<String, Errno> {
             win.geometry.width, win.geometry.height
         )),
         Some("workspace") => Ok(win.workspace.clone()),
-        Some("focused") => Ok(win.focused.to_string()),
         Some("fullscreen") => Ok(win.fullscreen.to_string()),
         Some("floating") => Ok(win.floating.to_string()),
         Some("pid") => Ok(win.pid.to_string()),
@@ -1102,7 +1110,7 @@ fn parse_window_write(id_str: &str, segs: &[&str], text: &str) -> Result<Desktop
         Some("focused") => {
             let val = format::parse_bool(text)?;
             if val { Ok(DesktopCommand::FocusWindow(id)) }
-            else { Err(Errno::EINVAL) } // Can't unfocus via write
+            else { Err(Errno::EINVAL) } // Write-trigger file: "false" is invalid
         }
         Some("workspace") => Ok(DesktopCommand::MoveWindowToWorkspace(id, text.to_string())),
         Some("fullscreen") => Ok(DesktopCommand::SetWindowFullscreen(id, format::parse_bool(text)?)),
@@ -1195,7 +1203,7 @@ fn parse_batch(text: &str) -> Result<DesktopCommand, Errno> {
 /// Parse a boolean from user input. Accepts "true", "false", "1", "0"
 /// (case-insensitive, whitespace stripped per ARCHITECTURE.md contract).
 pub fn parse_bool(text: &str) -> Result<bool, fuser::Errno> {
-    match text.to_lowercase().as_str() {
+    match text.trim().to_ascii_lowercase().as_str() {
         "true" | "1" => Ok(true),
         "false" | "0" => Ok(false),
         _ => Err(fuser::Errno::EINVAL),
@@ -1583,48 +1591,36 @@ any `stat()` polling agents to re-read the content.
 
 ## Integration with Compositor
 
-### Compositor-Side Setup
+### Full-Scope Setup (sidecar `ai-os-fused`)
 
 ```rust
-// In ai-os-compositor/src/main.rs (init sequence step 18)
+// In ai-os-compositor/src/main.rs (init sequence step 18+)
 
 // 1. Create shared state
 let desktop_state = Arc::new(ArcSwap::new(Arc::new(DesktopState::default())));
 
-// 2. Create command channel
-let (fuse_tx, fuse_rx) = calloop::channel::channel();
+// 2. Create compositor command endpoint for fused sidecar
+let cmd_sock_path = xdg_runtime_dir.join("ai-os/fused-cmd.sock");
+let cmd_server = start_fused_command_server(&cmd_sock_path, handle.clone())?;
 
-// 3. Register command channel on event loop
-handle.insert_source(fuse_rx, |event, _, state| {
-    if let calloop::channel::Event::Msg((command, reply)) = event {
-        let result = state.ai_os.execute_command(command);
-        let _ = reply.send(result);
-    }
+// 3. Export state snapshot channel (memfd + generation counter)
+let shared_state = SharedStatePublisher::new(desktop_state.clone())?;
+
+// 4. Spawn ai-os-fused sidecar
+let mount_point = xdg_runtime_dir.join("ai-os/desktop");
+let fused = spawn_ai_os_fused(SidecarConfig {
+    mount_point: mount_point.clone(),
+    events_sock: xdg_runtime_dir.join("ai-os/events.sock"),
+    cmd_sock: cmd_sock_path.clone(),
+    shared_state_fd: shared_state.memfd(),
 })?;
 
-// 4. Start FUSE (background thread pool)
-let mount_point = xdg_runtime_dir.join("ai-os/desktop");
-std::fs::create_dir_all(&mount_point)?;
-let fuse_session = ai_os_fuse::start_fuse(
-    desktop_state.clone(),
-    fuse_tx,
-    security_engine.clone(),
-    &mount_point,
-)?;
-
-// 5. Start event socket server (separate thread)
-let events_sock_path = xdg_runtime_dir.join("ai-os/events.sock");
-let event_server = ai_os_fuse::events::EventServer::new(
-    &events_sock_path,
-    desktop_state.clone(),
-)?;
-let event_broadcast_tx = start_event_server_thread(event_server);
-
-// 6. Start invalidation thread
-let invalidation_tx = ai_os_fuse::notifier::start_invalidation_thread(
-    fuse_session.notifier(),
-);
+// 5. Monitor sidecar process and restart/fail-safe on exit
+register_sidecar_supervision(fused.pid())?;
 ```
+
+Bootstrap/developer mode may still run FUSE in-process, but full-scope default
+uses the sidecar to isolate compositor stability from FUSE faults.
 
 ### Publishing State Updates
 
@@ -1635,11 +1631,13 @@ fn publish_desktop_state(&mut self) {
     let new_state = self.build_desktop_state();
     let old_state = self.desktop_state.load();
 
-    // Publish atomically
+    // Publish atomically (local + shared memfd for ai-os-fused)
     self.desktop_state.store(Arc::new(new_state.clone()));
+    self.shared_state.publish(&new_state);
 
-    // Diff old vs new and send invalidations
-    self.send_invalidations(&old_state, &new_state);
+    // Diff old vs new and notify sidecar to invalidate changed inodes
+    let changed_paths = self.diff_paths(&old_state, &new_state);
+    let _ = self.fused_notifier.send(FusedMsg::Invalidate(changed_paths));
 
     // Broadcast events
     for event in self.pending_events.drain(..) {
@@ -1702,6 +1700,7 @@ mod tests {
         assert_eq!(format::parse_bool("FALSE").unwrap(), false);
         assert_eq!(format::parse_bool("1").unwrap(), true);
         assert_eq!(format::parse_bool("0").unwrap(), false);
+        assert_eq!(format::parse_bool("true\n").unwrap(), true);
         assert!(format::parse_bool("maybe").is_err());
     }
 }

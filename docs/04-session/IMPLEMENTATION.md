@@ -41,11 +41,17 @@ rusqlite = { version = "0.38", features = ["bundled-sqlcipher"] }
 arc-swap = "1.7"
 tracing = "0.1"
 chrono = { version = "0.4", features = ["serde"] }
+keyring = { version = "3", features = ["linux-native-sync-persistent"] }
+secret-service = "4"
+getrandom = "0.2"
+hex = "0.4"
 ```
 
 The `bundled-sqlcipher` feature statically links SQLCipher into the binary,
 providing AES-256 encryption for clipboard history without an external library
-dependency.
+dependency. `keyring` is primary key storage for SQLCipher material (kernel
+keyring + Secret Service synchronized on Linux). Feature selection is explicit
+because `keyring` has no default backend features.
 
 ---
 
@@ -391,7 +397,8 @@ fn load_hints_from_file(path: &Path) -> Result<Vec<RestoreHint>, SessionError> {
 
 ## Heuristic Window Matching
 
-Two-tier matching: exact restore token first, then heuristic app_id + title.
+Two-tier matching: optional restore token first (experimental), then
+heuristic `app_id + title` as the primary cross-application path.
 
 ```rust
 // src/matching.rs
@@ -404,7 +411,7 @@ pub fn find_best_match(
     title: &str,
     restore_token: Option<&str>,
 ) -> Option<WindowPlacement> {
-    // Tier 1: Exact restore token match (xx-session-management-v1)
+    // Tier 1: Exact restore token match (xx-session-management-v1, if present)
     if let Some(token) = restore_token {
         if let Some(hint) = hints.iter_mut()
             .filter(|h| !h.consumed)
@@ -509,10 +516,13 @@ impl ClipboardDb {
             .map_err(|e| SessionError::ClipboardDbOpen(e.to_string()))?;
 
         // Enable SQLCipher encryption.
-        // Key is derived from a passphrase stored in the runtime dir.
-        // For v1: use a fixed key derived from the user's UID.
-        // This protects clipboard at rest but not from same-user access.
-        let key = generate_clipboard_key();
+        // Key material is loaded from system secret storage:
+        // 1) kernel keyring (preferred), 2) libsecret fallback.
+        // Generated once and persisted; never derived from UID.
+        let key = load_or_create_clipboard_key(
+            data_dir,
+            /* allow_insecure_file_fallback = */ false, // full-scope default
+        )?;
         conn.execute_batch(&format!("PRAGMA key = '{}';", key))
             .map_err(|e| SessionError::ClipboardDbInit(e.to_string()))?;
 
@@ -611,13 +621,55 @@ impl ClipboardDb {
     }
 }
 
-fn generate_clipboard_key() -> String {
-    // v1: Derive from UID. This protects at-rest but not from same-user.
-    // A runtime-generated key would be lost across reboots.
-    let uid = unsafe { libc::getuid() };
-    format!("ai-os-clipboard-{}", uid)
+fn load_or_create_clipboard_key(
+    data_dir: &Path,
+    allow_insecure_file_fallback: bool,
+) -> Result<String, SessionError> {
+    const KEY_NAME: &str = "ai-os/clipboard-sqlcipher-v1";
+
+    // 1) Preferred: kernel keyring via keyutils
+    if let Ok(existing) = keyring_get(KEY_NAME) {
+        return Ok(existing);
+    }
+
+    // 2) Fallback: Secret Service (libsecret-compatible providers)
+    if let Ok(existing) = secret_service_get(KEY_NAME) {
+        return Ok(existing);
+    }
+
+    // 3) Create fresh random key and persist to first available backend
+    let mut raw = [0u8; 32];
+    getrandom::getrandom(&mut raw)
+        .map_err(|e| SessionError::ClipboardDbInit(format!("key generation failed: {e}")))?;
+    let generated = hex::encode(raw);
+
+    if keyring_set(KEY_NAME, &generated).is_ok() {
+        return Ok(generated);
+    }
+    if secret_service_set(KEY_NAME, &generated).is_ok() {
+        return Ok(generated);
+    }
+
+    // 4) Last resort (reduced mode only): file fallback under data dir.
+    if allow_insecure_file_fallback {
+        let fallback = data_dir.join("clipboard.key");
+        std::fs::write(&fallback, generated.as_bytes())
+            .map_err(|e| SessionError::ClipboardDbInit(format!("key store failed: {e}")))?;
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&fallback, std::fs::Permissions::from_mode(0o600));
+        return Ok(generated);
+    }
+
+    Err(SessionError::ClipboardDbInit(
+        "no secure key backend available; refusing insecure key fallback in full-scope mode".into(),
+    ))
 }
 ```
+
+**Key rotation:** Store `key_version` in a small metadata table. Rotation writes
+new entries with the new key, then re-encrypts historical rows in batches before
+retiring the old key reference. If re-encryption is interrupted, both key
+versions remain readable until migration completes.
 
 ---
 

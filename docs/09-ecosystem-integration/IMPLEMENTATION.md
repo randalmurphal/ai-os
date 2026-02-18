@@ -24,11 +24,12 @@ crates/ai-os-compositor/
       environment.rs   # Environment variable setup (XDG, theming, IM) (~150 lines)
       notifications.rs # D-Bus notification monitoring via zbus (~300 lines)
       portal.rs        # org.freedesktop.impl.portal.Settings implementation (~200 lines)
+      portal_backend.rs # Screenshot/ScreenCast portal backend detection + config write (~150 lines)
       power.rs         # logind inhibitor, lid switch, suspend/resume (~250 lines)
       autostart.rs     # XDG autostart entry processing (~100 lines)
 ```
 
-Estimated total: ~1,300 lines added to the `ai-os-compositor` crate. These
+Estimated total: ~1,450 lines added to the `ai-os-compositor` crate. These
 modules integrate with the compositor's existing calloop event loop and `State`
 struct.
 
@@ -45,6 +46,7 @@ Added to `ai-os-compositor`'s `Cargo.toml` alongside existing dependencies:
 # D-Bus client for notification monitoring, portal Settings, and logind
 zbus = "5"
 logind-zbus = "5"
+which = "8"
 ```
 
 `zbus` 5 uses its own internal async executor by default (spawns a thread).
@@ -139,8 +141,9 @@ impl EcosystemManager {
     }
 
     /// Run the full startup sequence. Called after the Wayland socket is ready.
-    /// Steps: set environment -> export to systemd -> start session target ->
-    /// connect D-Bus -> take sleep inhibitor -> start notification monitor.
+    /// Steps: set environment -> export to systemd -> connect D-Bus ->
+    /// select/write portal backends -> start session target -> take sleep inhibitor ->
+    /// start notification monitor.
     pub fn startup(
         &mut self,
         wayland_display: &str,
@@ -148,11 +151,25 @@ impl EcosystemManager {
     ) -> Result<(), EcosystemError> {
         crate::ecosystem::environment::setup_environment(wayland_display, config);
         crate::ecosystem::session::export_environment(wayland_display)?;
-        crate::ecosystem::session::start_session_target()?;
-        self.session_target_started = true;
 
         self.dbus_session = crate::ecosystem::session::connect_session_bus().ok();
         self.dbus_system = crate::ecosystem::power::connect_system_bus().ok();
+
+        if let Some(ref conn) = self.dbus_session {
+            let backend = crate::ecosystem::portal_backend::detect_capture_portal_backend(conn)?;
+            crate::ecosystem::portal_backend::write_portal_preferences(backend)?;
+        } else {
+            // Fallback when session bus is temporarily unavailable: detect from
+            // installed backend binaries/service files so preferences are still
+            // written before portal activation.
+            let backend = crate::ecosystem::portal_backend::detect_capture_portal_backend_fs()?;
+            crate::ecosystem::portal_backend::write_portal_preferences(backend)?;
+        }
+
+        // Start graphical session AFTER portal preferences are written to avoid
+        // racing portal daemon activation with stale backend config.
+        crate::ecosystem::session::start_session_target()?;
+        self.session_target_started = true;
 
         if let Some(ref conn) = self.dbus_system {
             self.sleep_inhibitor = crate::ecosystem::power::take_sleep_inhibitor(conn).ok();
@@ -475,9 +492,12 @@ files.
 
 ## Portal Configuration Files
 
-### ai-os.portal
+Ship backend descriptors for both luminous and wlr so runtime can select the
+best available implementation without hard failure.
 
-Installed to `/usr/share/xdg-desktop-portal/portals/ai-os.portal`:
+### ai-os-luminous.portal
+
+Installed to `/usr/share/xdg-desktop-portal/portals/ai-os-luminous.portal`:
 
 ```ini
 [portal]
@@ -486,25 +506,91 @@ Interfaces=org.freedesktop.impl.portal.Screenshot;org.freedesktop.impl.portal.Sc
 UseIn=ai-os
 ```
 
-This tells `xdg-desktop-portal` that when running under `XDG_CURRENT_DESKTOP=ai-os`,
-the luminous portal backend handles Screenshot, ScreenCast, and RemoteDesktop.
+### ai-os-wlr.portal
 
-### ai-os-portals.conf
+Installed to `/usr/share/xdg-desktop-portal/portals/ai-os-wlr.portal`:
 
-Installed to `/usr/share/xdg-desktop-portal/ai-os-portals.conf` (or user-local
-at `~/.config/xdg-desktop-portal/ai-os-portals.conf`):
+```ini
+[portal]
+DBusName=org.freedesktop.impl.portal.desktop.wlr
+Interfaces=org.freedesktop.impl.portal.Screenshot;org.freedesktop.impl.portal.ScreenCast;org.freedesktop.impl.portal.RemoteDesktop
+UseIn=ai-os
+```
+
+### ai-os-portals.conf (generated at session start)
+
+Generated to `~/.config/xdg-desktop-portal/ai-os-portals.conf` by startup logic:
 
 ```ini
 [preferred]
 default=gtk
-org.freedesktop.impl.portal.Screenshot=luminous
-org.freedesktop.impl.portal.ScreenCast=luminous
+org.freedesktop.impl.portal.Screenshot=<luminous|wlr>
+org.freedesktop.impl.portal.ScreenCast=<luminous|wlr>
+org.freedesktop.impl.portal.RemoteDesktop=<luminous|unset>
 org.freedesktop.impl.portal.Settings=ai-os
 ```
 
-This sets `gtk` as the fallback portal backend (FileChooser, OpenURI, Notification,
-etc.) and overrides Screenshot/ScreenCast to use `luminous` and Settings to use
-the compositor's native implementation.
+Runtime selection order:
+1. `luminous` if `org.freedesktop.impl.portal.desktop.luminous` is activatable.
+2. `wlr` if luminous is unavailable and `org.freedesktop.impl.portal.desktop.wlr` is activatable (Screenshot/ScreenCast only).
+3. Leave screenshot/screencast/remotedesktop unset and log a warning if neither exists.
+
+```rust
+// src/ecosystem/portal_backend.rs
+
+pub enum CapturePortalBackend {
+    Luminous,
+    Wlr,
+    None,
+}
+
+pub fn detect_capture_portal_backend(conn: &zbus::Connection) -> Result<CapturePortalBackend, EcosystemError> {
+    // Query activatable names on session bus.
+    let names = list_activatable_names(conn)?;
+    if names.contains("org.freedesktop.impl.portal.desktop.luminous") {
+        return Ok(CapturePortalBackend::Luminous);
+    }
+    if names.contains("org.freedesktop.impl.portal.desktop.wlr") {
+        return Ok(CapturePortalBackend::Wlr);
+    }
+    Ok(CapturePortalBackend::None)
+}
+
+pub fn detect_capture_portal_backend_fs() -> Result<CapturePortalBackend, EcosystemError> {
+    // Fallback detection without D-Bus: inspect known binaries/service descriptors.
+    if which::which("xdg-desktop-portal-luminous").is_ok()
+        || std::path::Path::new("/usr/share/dbus-1/services/org.freedesktop.impl.portal.desktop.luminous.service").exists()
+    {
+        return Ok(CapturePortalBackend::Luminous);
+    }
+    if which::which("xdg-desktop-portal-wlr").is_ok()
+        || std::path::Path::new("/usr/share/dbus-1/services/org.freedesktop.impl.portal.desktop.wlr.service").exists()
+    {
+        return Ok(CapturePortalBackend::Wlr);
+    }
+    Ok(CapturePortalBackend::None)
+}
+
+pub fn write_portal_preferences(backend: CapturePortalBackend) -> Result<(), EcosystemError> {
+    let mut conf = String::from("[preferred]\ndefault=gtk\norg.freedesktop.impl.portal.Settings=ai-os\n");
+    match backend {
+        CapturePortalBackend::Luminous => {
+            conf.push_str("org.freedesktop.impl.portal.Screenshot=luminous\n");
+            conf.push_str("org.freedesktop.impl.portal.ScreenCast=luminous\n");
+            conf.push_str("org.freedesktop.impl.portal.RemoteDesktop=luminous\n");
+        }
+        CapturePortalBackend::Wlr => {
+            conf.push_str("org.freedesktop.impl.portal.Screenshot=wlr\n");
+            conf.push_str("org.freedesktop.impl.portal.ScreenCast=wlr\n");
+            // RemoteDesktop intentionally unset: wlr backend does not provide it.
+        }
+        CapturePortalBackend::None => {
+            // Leave capture portals unset; callers log degraded capability.
+        }
+    }
+    std::fs::write(portal_conf_path()?, conf).map_err(|e| EcosystemError::Io(e.to_string()))
+}
+```
 
 ---
 
@@ -1255,7 +1341,7 @@ protocols and D-Bus. No custom IPC is needed.
 | wlsunset / gammastep        | wlr-gamma-control-v1           | Color temperature                          |
 | swayidle / hypridle         | ext-idle-notify-v1             | Idle detection                             |
 | xwayland-satellite          | xdg_wm_base + viewporter       | X11 compatibility                          |
-| xdg-desktop-portal-luminous | D-Bus + ext-image-copy-capture | Screenshot/ScreenCast portals              |
+| xdg-desktop-portal-luminous / xdg-desktop-portal-wlr | D-Bus + ext-image-copy-capture / wlr-screencopy | Screenshot/ScreenCast portals with runtime fallback |
 | polkit-gnome-agent          | D-Bus                          | Privilege escalation UI                    |
 | Electron apps               | Wayland client (Ozone)         | xdg_wm_base (ELECTRON_OZONE_PLATFORM_HINT) |
 | Gamescope                   | Nested Wayland compositor      | Standard protocols                         |
@@ -1551,7 +1637,7 @@ mod tests {
 | -------------------- | --------------------------------------------------------- | ----------------------------------------------------------- |
 | M2b-1: Environment   | `environment.rs`, `EcosystemConfig`                       | Session env vars set on startup (XDG, cursor, IM, Electron) |
 | M2b-2: Systemd       | `session.rs`, systemd unit file, desktop entry            | `ai-os-session.target` starts/stops, portals activate       |
-| M2b-3: Portal config | `ai-os.portal`, `ai-os-portals.conf`                      | Portal backends selected correctly for ai-os sessions       |
+| M2b-3: Portal config | `ai-os-luminous.portal`, `ai-os-wlr.portal`, generated `ai-os-portals.conf` | Portal backend selected at runtime (luminous -> wlr fallback) |
 | M2b-4: Settings      | `portal.rs`, `SettingsPortal`                             | Apps read dark mode via `org.freedesktop.appearance`        |
 | M2b-5: Notifications | `notifications.rs`, D-Bus monitor thread                  | Notifications captured in DesktopState, visible in FUSE     |
 | M2b-6: Power         | `power.rs`, sleep inhibitor, PrepareForSleep              | Screen locks before sleep, session saved, clean resume      |

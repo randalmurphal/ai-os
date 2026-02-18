@@ -3,11 +3,11 @@
 This document provides implementation-level detail for the terminal integration
 subsystem. It takes the architectural decisions from `ARCHITECTURE.md` and
 translates them into concrete Rust module structures for detecting terminal
-state via escape sequences and /proc inspection.
+state via shell integration IPC, optional escape-sequence parsing, and /proc
+inspection.
 
-**Approach:** Passive detection only. No PTY interception, no terminal emulation.
-The compositor reads standard OSC escape sequences from terminal window titles
-and falls back to /proc inspection.
+**Approach:** Shell-integration IPC first, `/proc` fallback, title heuristics
+for non-authoritative hints. No PTY interception, no terminal emulation.
 
 ---
 
@@ -19,13 +19,15 @@ crates/ai-os-terminal/
   src/
     lib.rs                # Public API: TerminalDetector struct
     detector.rs           # Terminal window identification (~100 lines)
-    osc.rs                # OSC 7 and OSC 133 parsing (~200 lines)
+    shell_ipc.rs          # Primary shell integration channel (~250 lines)
+    osc.rs                # Optional OSC 7 / OSC 133 parsing for owned streams (~150 lines)
+    title.rs              # Non-authoritative title heuristics (~100 lines)
     proc.rs               # /proc/PID/cwd fallback (~100 lines)
     scrollback.rs         # Scrollback access with redaction (~200 lines)
     error.rs              # TerminalError type (~30 lines)
 ```
 
-Estimated total: ~630-800 lines for the `ai-os-terminal` crate.
+Estimated total: ~750-950 lines for the `ai-os-terminal` crate.
 
 ---
 
@@ -36,10 +38,13 @@ Estimated total: ~630-800 lines for the `ai-os-terminal` crate.
 ai-os-types = { path = "../ai-os-types" }
 regex = "1"
 tracing = "0.1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+urlencoding = "2"
 ```
 
-No heavy dependencies. The terminal subsystem is a pure detection library
-with no async runtime or system service requirements.
+No async runtime is required; shell IPC can be handled with a blocking Unix
+socket reader thread feeding calloop channels.
 
 ---
 
@@ -49,16 +54,22 @@ with no async runtime or system service requirements.
 // src/lib.rs
 
 use regex::RegexSet;
+use std::sync::Arc;
 
 pub struct TerminalDetector {
     /// Compiled regex set for matching terminal emulator app_ids.
     terminal_app_ids: RegexSet,
     /// Known terminal emulator patterns.
     known_terminals: Vec<String>,
+    /// Primary channel for structured shell updates.
+    shell_updates: Arc<crate::shell_ipc::ShellIpcReceiver>,
 }
 
 impl TerminalDetector {
-    pub fn new(extra_terminals: &[String]) -> Self {
+    pub fn new(
+        extra_terminals: &[String],
+        shell_updates: Arc<crate::shell_ipc::ShellIpcReceiver>,
+    ) -> Self {
         let mut patterns = vec![
             "^foot$".to_string(),
             "^Alacritty$".to_string(),
@@ -84,6 +95,7 @@ impl TerminalDetector {
         Self {
             terminal_app_ids,
             known_terminals: patterns,
+            shell_updates,
         }
     }
 
@@ -92,22 +104,27 @@ impl TerminalDetector {
         self.terminal_app_ids.is_match(app_id)
     }
 
-    /// Extract terminal state from a window title update.
-    /// Parses OSC 7 (CWD) and OSC 133 (command boundaries) if present.
-    pub fn parse_title_update(&self, title: &str) -> TitleInfo {
+    /// Apply structured state from shell integration IPC (primary path).
+    pub fn apply_shell_update(&self, update: &crate::shell_ipc::ShellUpdate) -> TitleInfo {
         let mut info = TitleInfo::default();
+        info.cwd = update.cwd.clone();
+        info.command = update.command.clone();
+        info.phase = update.phase.clone();
+        info
+    }
 
-        // Try OSC 7 (CWD)
-        if let Some(cwd) = crate::osc::parse_osc7(title) {
-            info.cwd = Some(cwd);
-        }
-
-        // Try to extract command from title (heuristic)
-        if let Some(command) = crate::osc::extract_command_from_title(title) {
+    /// Parse non-authoritative command hints from the title.
+    pub fn parse_title_hint(&self, title: &str) -> TitleInfo {
+        let mut info = TitleInfo::default();
+        if let Some(command) = crate::title::extract_command_from_title(title) {
             info.command = Some(command);
         }
-
         info
+    }
+
+    /// Drain the latest shell update for a specific terminal window.
+    pub fn take_shell_update(&self, window_id: WindowId) -> Option<crate::shell_ipc::ShellUpdate> {
+        self.shell_updates.take(window_id)
     }
 
     /// Read CWD from /proc for a terminal's child process.
@@ -125,102 +142,78 @@ impl TerminalDetector {
 pub struct TitleInfo {
     pub cwd: Option<String>,
     pub command: Option<String>,
+    pub phase: Option<String>, // prompt_start, cmd_start, cmd_end, etc.
 }
 ```
 
 ---
 
-## OSC Escape Sequence Parsing
+## Shell IPC and Optional OSC Parsing
 
 ```rust
+// src/shell_ipc.rs
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct ShellUpdate {
+    pub terminal_token: String,
+    pub cwd: Option<String>,
+    pub command: Option<String>,
+    pub phase: Option<String>, // prompt_start, cmd_start, cmd_end
+}
+
+/// Receive JSON lines on a compositor-owned Unix socket.
+/// Example shell-side payload:
+/// {"terminal_token":"tok_abc...","cwd":"/home/user/repos/ai-os","command":"cargo test","phase":"cmd_start"}
+pub fn start_shell_ipc_listener(
+    socket_path: &Path,
+    tx: calloop::channel::Sender<ShellUpdate>,
+) -> Result<(), TerminalError> {
+    // Listener thread accepts clients and forwards parsed updates over calloop channel.
+    // Socket is runtime-dir scoped and only reachable inside the compositor-managed namespace.
+    // terminal_token is minted by compositor and exported to the shell as
+    // AI_OS_TERMINAL_TOKEN for unambiguous window/session binding.
+    // Implementation omitted for brevity.
+    Ok(())
+}
+
 // src/osc.rs
 
-/// Parse OSC 7 (CWD reporting) from a window title.
-/// Format: \e]7;file://hostname/path\a
-/// Terminals often pass this through to the window title.
-/// Some terminals strip the ESC prefix, leaving just the URL.
-pub fn parse_osc7(title: &str) -> Option<String> {
-    // Look for file:// URL in the title
-    if let Some(idx) = title.find("file://") {
-        let url_part = &title[idx..];
-
-        // Extract path: skip "file://hostname" and get the path
-        // Format: file://hostname/absolute/path
-        let after_scheme = &url_part["file://".len()..];
-
-        // Find the hostname/path boundary (first '/' after hostname)
-        if let Some(path_start) = after_scheme.find('/') {
-            let path = &after_scheme[path_start..];
-
-            // URL-decode the path
-            let decoded = url_decode(path);
-
-            // Strip trailing control characters or BEL
-            let clean = decoded.trim_end_matches(|c: char| c.is_control());
-
-            if !clean.is_empty() && clean.starts_with('/') {
-                return Some(clean.to_string());
-            }
-        }
-    }
-
-    None
+/// Optional parser for raw OSC 7 payload (ONLY when we own the terminal stream).
+/// Input example: "file://host/home/user/path".
+pub fn parse_osc7_payload(payload: &str) -> Option<String> {
+    let after_scheme = payload.strip_prefix("file://")?;
+    let path_start = after_scheme.find('/')?;
+    let path = &after_scheme[path_start..];
+    let decoded = urlencoding::decode(path).ok()?.to_string();
+    if decoded.starts_with('/') { Some(decoded) } else { None }
 }
 
-/// URL-decode a path string (%XX -> byte).
-fn url_decode(input: &str) -> String {
-    let mut result = String::with_capacity(input.len());
-    let mut chars = input.chars();
-
-    while let Some(c) = chars.next() {
-        if c == '%' {
-            let hex: String = chars.by_ref().take(2).collect();
-            if hex.len() == 2 {
-                if let Ok(byte) = u8::from_str_radix(&hex, 16) {
-                    result.push(byte as char);
-                    continue;
-                }
-            }
-            result.push('%');
-            result.push_str(&hex);
-        } else {
-            result.push(c);
-        }
+/// Parse OSC 133 payload into phase tokens if present.
+pub fn parse_osc133_phase(payload: &str) -> Option<String> {
+    match payload {
+        "A" => Some("prompt_start".into()),
+        "B" => Some("cmd_start".into()),
+        "C" => Some("cmd_executed".into()),
+        "D" => Some("cmd_end".into()),
+        _ => None,
     }
-
-    result
 }
 
-/// Try to extract the running command from a terminal title.
-/// Many terminals set the title to "command - shell" or "user@host:path".
-/// This is best-effort heuristic.
+// src/title.rs
+
+/// Non-authoritative title heuristic for command hints only.
 pub fn extract_command_from_title(title: &str) -> Option<String> {
-    // Skip if title looks like just a path or user@host prompt
-    if title.starts_with('/') || title.contains('@') {
-        return None;
-    }
-
-    // Common pattern: "command args - terminal_name"
-    // or just "command args" for some terminals
     let cleaned = title.trim();
-    if cleaned.is_empty() {
+    if cleaned.is_empty() || cleaned.starts_with('/') || cleaned.contains('@') {
         return None;
     }
 
-    // If the title contains " - ", take the part before it
-    let command_part = if let Some(idx) = cleaned.find(" - ") {
-        &cleaned[..idx]
-    } else {
-        cleaned
-    };
-
-    // Skip if it looks like a shell prompt or path
+    let command_part = cleaned.split(" - ").next().unwrap_or(cleaned);
     let first_word = command_part.split_whitespace().next()?;
     let skip = ["bash", "zsh", "fish", "sh", "dash", "tcsh", "csh"];
     if skip.contains(&first_word) {
         return None;
     }
-
     Some(command_part.to_string())
 }
 ```
@@ -240,18 +233,17 @@ pub fn read_cwd(pid: u32) -> Option<String> {
 }
 
 /// Detect the shell type by reading /proc/PID/exe.
-/// Follows the child process chain to find the actual shell.
+/// Best-effort heuristic: may be wrong with tmux/screen, wrappers, or shell launchers.
 pub fn detect_shell(pid: u32) -> Option<String> {
-    // The terminal emulator's direct child is usually the shell.
-    // Read /proc/PID/task/PID/children to find the foreground group,
-    // or just read the direct child's exe.
+    // The terminal emulator's direct child is often (but not always) the shell.
+    // This fallback must never overwrite fresher shell-IPC state.
 
     let children = read_children(pid)?;
     if children.is_empty() {
         return None;
     }
 
-    // Check the first child (usually the shell)
+    // Check the first child (heuristic only)
     let child_pid = children[0];
     let exe = std::fs::read_link(format!("/proc/{}/exe", child_pid))
         .ok()?
@@ -342,12 +334,22 @@ pub fn redact_credentials(text: &str) -> String {
 
 ### Terminal State Updates
 
-The compositor calls the terminal detector on every window title change:
+The compositor consumes shell IPC updates continuously and uses title changes
+only as heuristic metadata:
 
 ```rust
-// In compositor's CompositorHandler::commit() or title change handler
+// In compositor event loop:
+// 1) On ShellUpdate event, apply authoritative terminal metadata.
+// 2) On title change, apply heuristic command hints only.
 
-fn on_title_changed(&mut self, window_id: WindowId, new_title: &str) {
+fn on_shell_update(&mut self, update: ShellUpdate) {
+    let window_id = match self.terminal_token_map.get(&update.terminal_token) {
+        Some(id) => *id,
+        None => {
+            tracing::debug!("ignoring shell update with unknown terminal token");
+            return;
+        }
+    };
     let win = match self.windows.get_mut(&window_id) {
         Some(w) => w,
         None => return,
@@ -358,8 +360,7 @@ fn on_title_changed(&mut self, window_id: WindowId, new_title: &str) {
         return;
     }
 
-    // Parse title for OSC 7 (CWD) and command info
-    let info = self.terminal_detector.parse_title_update(new_title);
+    let info = self.terminal_detector.apply_shell_update(&update);
 
     let mut changed = false;
 
@@ -377,7 +378,7 @@ fn on_title_changed(&mut self, window_id: WindowId, new_title: &str) {
         }
     }
 
-    if let Some(command) = info.command {
+    if let Some(command) = info.command.clone() {
         if win.terminal_info.as_ref().and_then(|t| t.command.as_deref()) != Some(&command) {
             let terminal = win.terminal_info.get_or_insert(TerminalInfo::default());
             terminal.command = Some(command.clone());
@@ -390,6 +391,12 @@ fn on_title_changed(&mut self, window_id: WindowId, new_title: &str) {
         }
     }
 
+    if let Some(phase) = info.phase {
+        let terminal = win.terminal_info.get_or_insert(TerminalInfo::default());
+        terminal.phase = Some(phase);
+        changed = true;
+    }
+
     // Detect shell type once (on first terminal detection)
     if win.terminal_info.as_ref().and_then(|t| t.shell.as_ref()).is_none() {
         if let Some(shell) = self.terminal_detector.detect_shell(win.pid) {
@@ -399,12 +406,40 @@ fn on_title_changed(&mut self, window_id: WindowId, new_title: &str) {
         }
     }
 
-    // /proc/PID/cwd fallback if OSC 7 not available
+    // /proc/PID/cwd fallback if shell integration has not provided CWD
+    // (best-effort only; do not override a recent IPC-provided cwd)
     if win.terminal_info.as_ref().and_then(|t| t.cwd.as_ref()).is_none() {
         if let Some(cwd) = self.terminal_detector.read_proc_cwd(win.pid) {
             let terminal = win.terminal_info.get_or_insert(TerminalInfo::default());
             terminal.cwd = Some(cwd);
             changed = true;
+        }
+    }
+
+    if changed {
+        self.publish_desktop_state();
+    }
+}
+
+fn on_title_changed(&mut self, window_id: WindowId, new_title: &str) {
+    let win = match self.windows.get_mut(&window_id) {
+        Some(w) => w,
+        None => return,
+    };
+    if !self.terminal_detector.is_terminal(&win.app_id) {
+        return;
+    }
+
+    // Heuristic-only command hint from title (no OSC parsing here)
+    let hint = self.terminal_detector.parse_title_hint(new_title);
+    if let Some(command) = hint.command {
+        let terminal = win.terminal_info.get_or_insert(TerminalInfo::default());
+        if terminal.command.as_deref() != Some(&command) {
+            terminal.command = Some(command.clone());
+            self.pending_events.push(DesktopEvent::TerminalCommandChanged {
+                id: window_id,
+                command,
+            });
         }
     }
 }
@@ -418,10 +453,12 @@ fn on_title_changed(&mut self, window_id: WindowId, new_title: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Arc;
 
     #[test]
     fn test_is_terminal() {
-        let detector = TerminalDetector::new(&[]);
+        let shell_rx = Arc::new(crate::shell_ipc::ShellIpcReceiver::default());
+        let detector = TerminalDetector::new(&[], shell_rx);
         assert!(detector.is_terminal("foot"));
         assert!(detector.is_terminal("Alacritty"));
         assert!(detector.is_terminal("kitty"));
@@ -431,26 +468,26 @@ mod tests {
     }
 
     #[test]
-    fn test_osc7_parsing() {
+    fn test_osc7_payload_parsing() {
         assert_eq!(
-            parse_osc7("file://hostname/home/user/repos"),
+            crate::osc::parse_osc7_payload("file://hostname/home/user/repos"),
             Some("/home/user/repos".to_string())
         );
         assert_eq!(
-            parse_osc7("file://localhost/home/user/path%20with%20spaces"),
+            crate::osc::parse_osc7_payload("file://localhost/home/user/path%20with%20spaces"),
             Some("/home/user/path with spaces".to_string())
         );
-        assert_eq!(parse_osc7("just a title"), None);
+        assert_eq!(crate::osc::parse_osc7_payload("not-a-file-url"), None);
     }
 
     #[test]
     fn test_command_extraction() {
         assert_eq!(
-            extract_command_from_title("nvim src/main.rs - foot"),
+            crate::title::extract_command_from_title("nvim src/main.rs - foot"),
             Some("nvim src/main.rs".to_string())
         );
-        assert_eq!(extract_command_from_title("bash"), None); // Shell, not a command
-        assert_eq!(extract_command_from_title("/home/user"), None); // Path
+        assert_eq!(crate::title::extract_command_from_title("bash"), None); // Shell, not a command
+        assert_eq!(crate::title::extract_command_from_title("/home/user"), None); // Path
     }
 
     #[test]
@@ -463,11 +500,6 @@ mod tests {
         assert!(redacted.contains("echo hello"));
     }
 
-    #[test]
-    fn test_url_decode() {
-        assert_eq!(url_decode("/home/user/path%20name"), "/home/user/path name");
-        assert_eq!(url_decode("/normal/path"), "/normal/path");
-    }
 }
 ```
 
@@ -475,10 +507,11 @@ mod tests {
 
 ## Implementation Milestones
 
-| Milestone          | What's Built                              | What Works                                   |
-| ------------------ | ----------------------------------------- | -------------------------------------------- |
-| M4c-1: Detection   | TerminalDetector, app_id matching         | Terminal windows identified in DesktopState  |
-| M4c-2: OSC parsing | OSC 7 CWD parsing from title updates      | `cat /desktop/windows/{id}/terminal/cwd`     |
-| M4c-3: /proc       | /proc/PID/cwd fallback, shell detection   | CWD available even without OSC 7 support     |
-| M4c-4: Events      | TerminalCwdChanged, TerminalCommandChanged | Agents notified of terminal state changes    |
-| M4c-5: Scrollback  | Credential redaction, gated access        | Authorized agents read filtered scrollback   |
+| Milestone              | What's Built                                            | What Works                                        |
+| ---------------------- | ------------------------------------------------------- | ------------------------------------------------- |
+| M4c-1: Detection       | TerminalDetector, app_id matching                       | Terminal windows identified in DesktopState       |
+| M4c-2: Shell IPC       | Structured shell update channel (`cwd`, command, phase) | `cat /desktop/windows/{id}/terminal/cwd` reliable |
+| M4c-3: /proc fallback  | /proc/PID/cwd fallback, shell detection                 | CWD available even without shell integration      |
+| M4c-4: Heuristic titles| Title command hints (non-authoritative)                | Command hints available when IPC missing          |
+| M4c-5: Events          | TerminalCwdChanged, TerminalCommandChanged              | Agents notified of terminal state changes         |
+| M4c-6: Scrollback      | Credential redaction, gated access                      | Authorized agents read filtered scrollback        |

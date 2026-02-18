@@ -96,9 +96,14 @@ pub struct SecurityEngine {
     audit: Arc<AuditWriter>,
 
     // ── HMAC key ─────────────────────────────────────────────────────
-    /// 256-bit key for policy database integrity.
-    /// Loaded from $XDG_RUNTIME_DIR/ai-os/policy.key at init.
+    /// In-memory session key for policy database integrity (HMAC).
+    /// Derived at startup from a persistent root key + runtime nonce.
     hmac_key: [u8; 32],
+
+    // ── Registration mode ────────────────────────────────────────────
+    /// Bootstrap allows open self-registration. FullScope requires
+    /// compositor-managed launch/registration path.
+    registration_mode: RegistrationMode,
 }
 ```
 
@@ -113,9 +118,10 @@ impl SecurityEngine {
     /// Create a new security engine. Loads policy database, verifies HMAC.
     /// If HMAC fails, starts with default (minimal) capabilities for all agents.
     pub fn new(
-        runtime_dir: &Path,  // $XDG_RUNTIME_DIR/ai-os/
-        data_dir: &Path,     // ~/.local/share/ai-os/
+        runtime_dir: &Path,  // $XDG_RUNTIME_DIR/ai-os/ (session nonce/input only)
+        data_dir: &Path,     // ~/.local/share/ai-os/ (persistent root key + policy DB)
         default_caps: AgentCapabilities,
+        registration_mode: RegistrationMode,
     ) -> Result<Self, SecurityError>;
 
     // ── Identity ─────────────────────────────────────────────────────
@@ -195,6 +201,11 @@ pub enum CapabilityMode {
     Write,
     ReadWrite,
 }
+
+pub enum RegistrationMode {
+    Bootstrap,
+    FullScope,
+}
 ```
 
 ---
@@ -203,6 +214,8 @@ pub enum CapabilityMode {
 
 Agents are identified by PID at registration time, with starttime verification
 to detect PID recycling and pidfd monitoring for instant death notification.
+Child membership is tracked via compositor-known spawn lineage (or agent cgroup
+membership), not by unbounded scans of `/proc/*/status`.
 
 ```rust
 // src/identity.rs
@@ -528,7 +541,11 @@ impl RateLimiter {
         if self.max_reads_per_sec == 0 {
             return true; // Unlimited
         }
-        self.check_and_record(&mut self.read_timestamps.clone(), self.max_reads_per_sec)
+        Self::check_and_record(
+            &mut self.read_timestamps,
+            self.max_reads_per_sec,
+            self.window,
+        )
     }
 
     /// Check and record a write operation. Returns false if rate exceeded.
@@ -536,12 +553,19 @@ impl RateLimiter {
         if self.max_writes_per_sec == 0 {
             return true;
         }
-        self.check_and_record(&mut self.write_timestamps.clone(), self.max_writes_per_sec)
+        Self::check_and_record(
+            &mut self.write_timestamps,
+            self.max_writes_per_sec,
+            self.window,
+        )
     }
 
-    fn check_and_record(timestamps: &mut VecDeque<Instant>, max: u16) -> bool {
+    fn check_and_record(
+        timestamps: &mut VecDeque<Instant>,
+        max: u16,
+        window: Duration,
+    ) -> bool {
         let now = Instant::now();
-        let window = Duration::from_secs(1);
 
         // Evict expired entries
         while timestamps.front().map_or(false, |t| now.duration_since(*t) > window) {
@@ -668,11 +692,11 @@ pub fn apply_agent_landlock(
 
     // EXCLUDED paths (NOT in any rule, so access is denied):
     // - ~/.config/ai-os/        (config directory)
-    // - ~/.local/share/ai-os/   (policy database + audit logs)
-    // - $XDG_RUNTIME_DIR/ai-os/ (policy key file)
-    //   Note: Landlock DOES NOT control connect() to pathname Unix sockets.
-    //   events.sock, mcp.sock, ctl.sock are protected at the application
-    //   level via SO_PEERCRED (see 02-fuse-daemon).
+    // - ~/.local/share/ai-os/   (policy DB + audit logs + persistent root keys)
+    // Note: Landlock DOES NOT control connect() to pathname Unix sockets.
+    // Pathname socket isolation is enforced by runtime namespace allowlisting:
+    // agents only see events.sock + mcp.sock (+ optional restricted Wayland socket).
+    // SO_PEERCRED remains required at server endpoints.
 
     // Network rules (only for Full access -- None and UnixOnly have no
     // allow rules, so all TCP is denied)
@@ -709,6 +733,18 @@ pub enum LandlockStatus {
 }
 ```
 
+### Runtime Namespace Mediation (required for pathname sockets)
+
+Landlock does not govern `connect()` to pathname Unix sockets. Full-scope
+isolation therefore requires launching each agent in a private runtime
+namespace where `$XDG_RUNTIME_DIR` exposes only:
+- `ai-os/events.sock`
+- `ai-os/mcp.sock`
+- optional restricted Wayland socket
+
+Do not expose `ctl.sock`, session bus socket, PipeWire sockets, SSH/GPG agent
+sockets, or arbitrary `/run/user/$UID/*` paths.
+
 ### Kernel ABI Detection for Startup Warnings
 
 ```rust
@@ -717,27 +753,49 @@ pub enum LandlockStatus {
 /// Check the Landlock ABI supported by the running kernel.
 /// Used at compositor startup to log degradation warnings.
 pub fn detect_landlock_abi() -> ABI {
-    // Ruleset::default() probes the kernel via landlock_create_ruleset()
-    // with LANDLOCK_CREATE_RULESET_VERSION flag.
-    // We create a throwaway ruleset just to check the ABI.
-    let ruleset = Ruleset::default();
-    // The ABI is determined during default(). We can check it via
-    // a test handle_access call.
+    // Probe from highest known ABI down. A candidate is accepted only if we can
+    // declare rights/scopes valid for that ABI and successfully create ruleset.
+    let probes = [
+        (ABI::V6, true, true),  // fs + net + abstract-socket/signal scopes
+        (ABI::V5, true, false), // fs + net
+        (ABI::V4, true, false), // fs + net
+        (ABI::V3, false, false),
+        (ABI::V2, false, false),
+        (ABI::V1, false, false),
+    ];
 
-    // Probe: try to handle V6 scope. The result tells us the ABI.
-    let test = Ruleset::default()
-        .handle_access(AccessFs::from_all(ABI::V6));
+    for (abi, probe_net, probe_scope) in probes {
+        let mut rs = match Ruleset::default().handle_access(AccessFs::from_all(abi)) {
+            Ok(v) => v,
+            Err(_) => continue,
+        };
 
-    match test {
-        Ok(rs) => {
-            // Try to create -- if it succeeds, we have at least V1
-            match rs.create() {
-                Ok(_) => ABI::V6, // Best-effort accepted V6 flags
-                Err(_) => ABI::Unsupported,
-            }
+        if probe_net {
+            rs = match rs
+                .handle_access(AccessNet::BindTcp)
+                .and_then(|v| v.handle_access(AccessNet::ConnectTcp))
+            {
+                Ok(v) => v,
+                Err(_) => continue,
+            };
         }
-        Err(_) => ABI::Unsupported,
+
+        if probe_scope {
+            rs = match rs
+                .scope(Scope::AbstractUnixSocket)
+                .and_then(|v| v.scope(Scope::Signal))
+            {
+                Ok(v) => v,
+                Err(_) => continue,
+            };
+        }
+
+        if rs.create().is_ok() {
+            return abi;
+        }
     }
+
+    ABI::Unsupported
 }
 
 /// Log degradation warnings at compositor startup.
@@ -909,6 +967,21 @@ pub fn apply_agent_seccomp(
         .map_err(|e| SecurityError::Seccomp(format!("apply: {e}")))
 }
 ```
+
+### Seccomp Profile Matrix (per agent class)
+
+Seccomp policy is not one global filter. Build filters from agent profile and
+apply in the child after `fork()` and before `execve()`:
+
+| Agent Class       | NetworkAccess | Extra Blocks                     | Typical Use Case                       |
+| ----------------- | ------------- | -------------------------------- | -------------------------------------- |
+| `read_only`       | `None`        | `clone3` (optional), `mount`     | Inspect filesystem, no writes/network  |
+| `workspace_write` | `UnixOnly`    | `mount`, `bpf`, `perf_event_open`| Local coding agents, IPC only          |
+| `tooling_online`  | `Full`        | `ptrace`, `process_vm_*`, io_uring| Agents needing remote APIs             |
+| `admin`           | `Full`        | Minimal additional blocks         | Explicitly-approved maintenance tasks  |
+
+This matrix is enforced by capability profile selection in the launcher; do not
+share one BPF program across all agent types.
 
 ---
 
@@ -1086,11 +1159,11 @@ struct PolicyFile {
     hmac: String,
 }
 
-/// Load or generate the HMAC key.
-/// Stored at $XDG_RUNTIME_DIR/ai-os/policy.key (256-bit random).
-/// Generated on first run, re-read on subsequent starts.
-pub fn load_or_create_hmac_key(runtime_dir: &Path) -> Result<[u8; 32], SecurityError> {
-    let key_path = runtime_dir.join("policy.key");
+/// Load or generate the persistent root key.
+/// Stored at ~/.local/share/ai-os/keys/policy-root.key (256-bit random).
+pub fn load_or_create_policy_root_key(data_dir: &Path) -> Result<[u8; 32], SecurityError> {
+    let keys_dir = data_dir.join("keys");
+    let key_path = keys_dir.join("policy-root.key");
 
     if key_path.exists() {
         let key_bytes = std::fs::read(&key_path)
@@ -1100,27 +1173,60 @@ pub fn load_or_create_hmac_key(runtime_dir: &Path) -> Result<[u8; 32], SecurityE
         }
         let mut key = [0u8; 32];
         key.copy_from_slice(&key_bytes);
-        Ok(key)
-    } else {
-        // Generate new key
-        let mut key = [0u8; 32];
-        getrandom::getrandom(&mut key)
-            .map_err(|e| SecurityError::KeyGenFailed(e.to_string()))?;
+        return Ok(key);
+    }
 
-        // Write with restrictive permissions (0600)
+    let mut key = [0u8; 32];
+    getrandom::getrandom(&mut key)
+        .map_err(|e| SecurityError::KeyGenFailed(e.to_string()))?;
+
+    std::fs::create_dir_all(&keys_dir)
+        .map_err(|e| SecurityError::KeyStoreFailed(e.to_string()))?;
+    std::fs::write(&key_path, &key)
+        .map_err(|e| SecurityError::KeyStoreFailed(e.to_string()))?;
+
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600))
+        .map_err(|e| SecurityError::KeyStoreFailed(e.to_string()))?;
+
+    Ok(key)
+}
+
+/// Derive an in-memory session HMAC key from persistent root key + session nonce.
+/// Nonce is stored in runtime dir so each session has unique derived material.
+pub fn derive_session_hmac_key(
+    root_key: &[u8; 32],
+    runtime_dir: &Path,
+) -> Result<[u8; 32], SecurityError> {
+    use hmac::{Hmac, Mac};
+    use sha2::Sha256;
+
+    let nonce_path = runtime_dir.join("session.nonce");
+    let nonce = if nonce_path.exists() {
+        std::fs::read(&nonce_path).map_err(|e| SecurityError::KeyLoadFailed(e.to_string()))?
+    } else {
+        let mut n = vec![0u8; 32];
+        getrandom::getrandom(&mut n).map_err(|e| SecurityError::KeyGenFailed(e.to_string()))?;
         std::fs::create_dir_all(runtime_dir)
             .map_err(|e| SecurityError::KeyStoreFailed(e.to_string()))?;
-        std::fs::write(&key_path, &key)
-            .map_err(|e| SecurityError::KeyStoreFailed(e.to_string()))?;
+        std::fs::write(&nonce_path, &n).map_err(|e| SecurityError::KeyStoreFailed(e.to_string()))?;
+        n
+    };
 
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&key_path,
-            std::fs::Permissions::from_mode(0o600))
-            .map_err(|e| SecurityError::KeyStoreFailed(e.to_string()))?;
+    type HmacSha256 = Hmac<Sha256>;
+    let mut mac = HmacSha256::new_from_slice(root_key).expect("fixed-size root key");
+    mac.update(b"ai-os-policy-hmac-session-v1");
+    mac.update(&nonce);
+    let bytes = mac.finalize().into_bytes();
 
-        Ok(key)
-    }
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&bytes[..32]);
+    Ok(out)
 }
+
+// In SecurityEngine::new():
+// let root = load_or_create_policy_root_key(data_dir)?;
+// let hmac_key = derive_session_hmac_key(&root, runtime_dir)?;
 
 /// Load the policy database from disk. Verifies HMAC integrity.
 /// Returns default policy if HMAC fails or file doesn't exist.
@@ -1520,8 +1626,14 @@ impl SecurityEngine {
 
         match agent_id {
             None => {
-                // Unregistered: only /desktop/agents/register is writable
-                path == "/desktop/agents/register"
+                // Unregistered writes are mode-gated.
+                if path != "/desktop/agents/register" {
+                    return false;
+                }
+                match self.registration_mode {
+                    RegistrationMode::Bootstrap => true,
+                    RegistrationMode::FullScope => false,
+                }
             }
             Some(id) => {
                 // Register is always writable (idempotent)
@@ -1618,6 +1730,7 @@ let security = Arc::new(SecurityEngine::new(
     &runtime_dir,
     &data_dir,
     config.agents.default_capabilities.clone(),
+    RegistrationMode::FullScope,
 )?);
 
 // 2. Log Landlock status at startup

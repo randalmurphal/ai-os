@@ -262,7 +262,8 @@ security by speaking Wayland protocols directly.
 
 ### 02-fuse-daemon: Virtual Filesystem
 
-**Owns:** Mounting/unmounting the /desktop filesystem, inode management,
+**Owns:** Mounting/unmounting the desktop filesystem at a configurable mount
+point (default `$XDG_RUNTIME_DIR/ai-os/desktop`), inode management,
 translating file operations to compositor queries, event notification
 to watching agents via Unix socket.
 
@@ -276,7 +277,7 @@ and `destroy`) requiring interior mutability via `ArcSwap` for shared state.
 **Filesystem layout:**
 
 ```
-/desktop/                           # Mount point (configurable)
+/desktop/                           # Logical API root (default mount: $XDG_RUNTIME_DIR/ai-os/desktop)
   api-version                       # R: filesystem schema version ("1")
   windows/
     {id}/
@@ -284,7 +285,7 @@ and `destroy`) requiring interior mutability via `ArcSwap` for shared state.
       app-id                        # R: Wayland app_id
       geometry                      # R: "x,y,width,height"
       workspace                     # RW: workspace name (write to move)
-      focused                       # RW: "true"/"false", write to focus
+      focused                       # W: write-trigger focus request ("true"/"1")
       fullscreen                    # RW: "true"/"false"
       floating                      # RW: "true"/"false"
       pid                           # R: owning process PID
@@ -343,28 +344,23 @@ socket; the compositor publishes events to it.
 
 **Socket access for sandboxed agents:** Landlock filesystem access rights
 (`AccessFs::ReadFile`, `AccessFs::WriteFile`, etc.) control `open()`, NOT
-`connect()`. A Landlock-sandboxed process can `connect()` to any pathname
-Unix socket regardless of filesystem access restrictions. This means agents
-can freely connect to `events.sock`, `mcp.sock`, and `ctl.sock` by path
-even though `$XDG_RUNTIME_DIR/ai-os/` is Landlock-excluded. Landlock V6
-`LANDLOCK_SCOPE_ABSTRACT_UNIX_SOCKET` restricts *abstract* sockets only,
-not pathname sockets.
+`connect()` to pathname Unix sockets. For full-scope isolation, agents must run
+in a private runtime namespace with an allowlisted socket directory (only
+`events.sock`, `mcp.sock`, and optional restricted Wayland socket). Landlock V6
+`LANDLOCK_SCOPE_ABSTRACT_UNIX_SOCKET` adds protection for abstract sockets only.
 
-**Security boundary for sockets is application-level, not Landlock:**
+**Security boundary for sockets is namespace + application-level checks:**
 
-| Socket        | Protection                                                      |
-| ------------- | --------------------------------------------------------------- |
-| `events.sock` | `SO_PEERCRED` identifies agent; events filtered by capabilities |
-| `mcp.sock`    | `SO_PEERCRED` maps PID to agent; same capability checks as FUSE |
-| `ctl.sock`    | `SO_PEERCRED` rejects registered agent PIDs (agents use FUSE)   |
-| `policy.key`  | Regular file -- Landlock `AccessFs::ReadFile` exclusion works   |
+| Socket/Path   | Protection                                                                  |
+| ------------- | --------------------------------------------------------------------------- |
+| `events.sock` | Runtime namespace allowlist + `SO_PEERCRED`; events filtered by capability |
+| `mcp.sock`    | Runtime namespace allowlist + `SO_PEERCRED`; same checks as FUSE           |
+| `ctl.sock`    | Not present in agent runtime namespace + `SO_PEERCRED` PID rejection       |
+| `keys/*`      | Persistent key directory excluded from agent file scope via Landlock        |
 
-Agents cannot `readdir` the parent directory (Landlock excludes it), so
-they cannot discover socket names. But they CAN `connect()` to a known
-path. This is acceptable because all sockets validate callers via
-`SO_PEERCRED` and apply the same capability checks as FUSE. The Landlock
-directory exclusion protects regular files (`policy.key`) but not socket
-connections.
+Namespace allowlisting is mandatory for full-scope security because pathname
+socket `connect()` bypasses Landlock path rules. `SO_PEERCRED` and capability
+checks remain required, but are not sufficient by themselves for isolation.
 
 **`stat()` size=0 compatibility note:** Many tools (e.g., `wc -c`, `mmap`,
 some language file-read functions) check `stat()` size to allocate buffers.
@@ -397,13 +393,17 @@ File permissions: read-only files `0444`, read-write files `0644`,
 write-only files `0200`. `stat()` returns `size = 0` for all virtual
 files (see compatibility note above).
 
+Write-trigger files consume trimmed payload for compatibility but do not
+interpret full boolean state transitions. `windows/*/focused` and
+`windows/*/close` are trigger files.
+
 **Communication with compositor:**
 
-The FUSE daemon runs as a thread pool within the compositor process (not a
-separate process). It reads state via `arc_swap::ArcSwap<DesktopState>` --
-the compositor atomically publishes a new `Arc<DesktopState>` on each state
-change. FUSE threads call `ArcSwap::load()` for zero-contention snapshot
-reads. No locks, no writer starvation, true snapshot consistency.
+The reference implementation starts with an in-process FUSE daemon for
+bootstrap velocity. The full-scope daily-driver profile runs FUSE in a
+separate `ai-os-fused` process supervised by the compositor. Both profiles use
+`arc_swap::ArcSwap<DesktopState>` snapshots for lock-free reads and a
+request-response command channel for writes.
 
 For writes (focus change, close, etc.), the FUSE daemon sends a command
 plus a `oneshot::Sender<Result<(), FuseError>>` to the compositor via a
@@ -475,33 +475,36 @@ privileges (modify config, access other agents' data), or deny service
 
 The security model must cover ALL access paths, not just FUSE:
 
-| Access Path  | Enforcement Point           | Mechanism                    |
-| ------------ | --------------------------- | ---------------------------- |
-| FUSE files   | FUSE daemon (layer 4)       | Per-file capability checks   |
-| Wayland      | Compositor (layer 5)        | wp-security-context-v1       |
-| Unix sockets | Agent environment (layer 1) | Landlock + env var stripping |
-| D-Bus        | Agent environment (layer 1) | Landlock + env var stripping |
-| Network      | Seccomp (layer 2)           | Syscall filtering            |
-| IPC socket   | IPC server (layer 5)        | Token auth + Landlock        |
+| Access Path  | Enforcement Point                  | Mechanism                                                                     |
+| ------------ | ---------------------------------- | ----------------------------------------------------------------------------- |
+| FUSE files   | FUSE daemon (layer 5)              | Per-file capability checks                                                    |
+| Wayland      | Compositor (layer 6)               | wp-security-context-v1                                                        |
+| Unix sockets | Agent runtime namespace + servers  | Runtime namespace allowlist + `SO_PEERCRED` + capability checks               |
+| D-Bus        | Agent runtime namespace + launcher | Runtime namespace mediation (+ Landlock V6 abstract-socket scope if available) |
+| Network      | Seccomp (layer 3)                  | Syscall filtering                                                             |
+| IPC socket   | IPC server + runtime namespace     | Namespace exclusion + `SO_PEERCRED` + token auth                              |
 
 **Security layers (defense in depth):**
 
 | Layer | Technology                  | Purpose                                                            |
 | ----- | --------------------------- | ------------------------------------------------------------------ |
-| 1     | Landlock (`landlock` crate) | Filesystem + IPC socket restriction                                |
-| 2     | Seccomp-BPF (`seccompiler`) | Syscall filtering (network, ptrace)                                |
-| 3     | Environment stripping       | Remove $WAYLAND_DISPLAY, $DBUS_SESSION_BUS_ADDRESS, $SSH_AUTH_SOCK |
-| 4     | FUSE permissions            | Per-file read/write authorization                                  |
-| 5     | wp-security-context-v1      | Wayland protocol binding restriction                               |
-| 6     | Audit log                   | All agent actions recorded                                         |
+| 1     | Runtime namespace isolation | Restrict visible `$XDG_RUNTIME_DIR` sockets/files                  |
+| 2     | Landlock (`landlock` crate) | Filesystem restriction + abstract-socket/signal scoping (V6)      |
+| 3     | Seccomp-BPF (`seccompiler`) | Syscall filtering (network, ptrace)                                |
+| 4     | Environment stripping       | Remove ambient discovery hints (Wayland, D-Bus, SSH, etc.)        |
+| 5     | FUSE permissions            | Per-file read/write authorization                                  |
+| 6     | wp-security-context-v1      | Wayland protocol binding restriction                               |
+| 7     | Audit log                   | All agent actions recorded                                         |
 
 **Agent identity (resolved):**
 
 Agents are identified by **PID at registration time**. When an agent registers
 (writes to `/desktop/agents/register`), the compositor records `req.pid()`
 from the FUSE request and maps it to the assigned agent ID. All subsequent
-FUSE operations from that PID (and its children via `/proc/PID/status` ppid
-tracking) are attributed to that agent.
+FUSE operations are attributed by a tracked process set using `(pid, starttime)`
+records plus `pidfd` liveness handles. Child processes launched as part of the
+registered agent session inherit that agent identity; this is tracked via known
+spawn lineage and pidfds, not by unbounded global `/proc/*/status` PPID scans.
 
 PID-based identity limitations (documented, accepted for v1):
 - PIDs can be recycled after process exit. Mitigations: (1) compositor
@@ -512,8 +515,9 @@ PID-based identity limitations (documented, accepted for v1):
   if pidfd is unavailable. Dead PIDs are immediately deregistered.
 - Forked children inherit the parent's identity. This is intentional -- an
   agent's child processes should share its capabilities.
-- Same-user processes can impersonate. Mitigation: layers 1-3 prevent
-  non-agent processes from accessing the FUSE mount at all.
+- Same-user processes can attempt impersonation. Mitigations: PID+starttime
+  validation, pidfd liveness, runtime-namespace isolation for managed agents,
+  and default-minimal capabilities on fresh registration.
 
 Token-based identity (v2 enhancement): compositor issues a 256-bit random
 bearer token at registration, stored in a file only readable within the
@@ -569,20 +573,25 @@ user-editable config file. The config file defines default capabilities for
 new agents; the policy database stores granted capabilities per agent ID.
 This prevents privilege escalation via config file modification.
 
-The policy database includes an HMAC integrity tag (keyed with a compositor-
-generated secret stored in `$XDG_RUNTIME_DIR/ai-os/policy.key`). On load,
-the compositor verifies the HMAC; if it fails, the database is treated as
-corrupt and all agents start with default (minimal) capabilities.
+The policy database includes an HMAC integrity tag keyed from a persistent root
+key at `~/.local/share/ai-os/keys/policy-root.key` (mode `0600`, compositor-only).
+At startup, the compositor derives an in-memory session key from
+`(root key + session nonce)` and uses that derived key for runtime HMAC
+operations. On load, the compositor verifies the HMAC; if it fails, the
+database is treated as corrupt and all agents start with default (minimal)
+capabilities.
 
 **Landlock agent filesystem scope:** Agent Landlock rules MUST exclude:
 - `~/.config/ai-os/` (config directory -- prevents keybinding injection via
   config file modification + SIGHUP trigger)
-- `~/.local/share/ai-os/` (policy database + audit logs)
-- `$XDG_RUNTIME_DIR/ai-os/` (policy key file). Note: Landlock filesystem
-  access rights do NOT control `connect()` to pathname Unix sockets --
-  agents can still connect to `events.sock`, `mcp.sock`, and `ctl.sock`
-  by known path. These sockets are protected at the application level via
-  `SO_PEERCRED` (see 02-fuse-daemon socket access table).
+- `~/.local/share/ai-os/` (policy database + audit logs + persistent keys)
+- Any non-allowlisted runtime socket paths. Note: Landlock filesystem access
+  rights do NOT control `connect()` to pathname Unix sockets.
+
+Pathname socket isolation is enforced by runtime namespace allowlisting:
+agents only see `events.sock`, `mcp.sock`, and optional restricted Wayland
+socket paths. `ctl.sock`, D-Bus session sockets, PipeWire sockets, SSH/GPG
+agent sockets, and other ambient endpoints are absent from the namespace.
 
 **Capability revocation:** Capabilities can be revoked immediately via:
 - `ai-os-ctl agent revoke <agent-id> <capability>` (IPC)
@@ -595,11 +604,17 @@ corrupt and all agents start with default (minimal) capabilities.
 same-user processes (standard FUSE `allow_other` is NOT set). Unregistered
 processes can `readdir` and `stat` (to discover the filesystem), but reads
 and writes to capability-gated files return `EACCES`. Writing to
-`/desktop/agents/register` is always permitted (it is the bootstrap entry
-point). The write handler records the caller's PID, assigns default
+`/desktop/agents/register` is permitted in bootstrap/reduced mode (it is the
+bootstrap entry point). The write handler records the caller's PID, assigns default
 capabilities from the config, stores them in the policy database, and
 returns the byte count written. The agent then reads its assigned ID and
 capabilities from `/desktop/agents/self/capabilities`.
+
+In **full-scope mode**, registration is restricted to compositor-launched
+agents (or a compositor-managed launcher/broker) that already run in the
+restricted runtime namespace. Direct registration from arbitrary same-user
+processes is rejected (`EACCES`). The permissive behavior above applies only
+to reduced-security/bootstrap mode.
 
 **Registration limits:** Maximum 64 concurrent agents. Registration from
 an already-registered PID returns the existing agent ID (idempotent, not
@@ -628,9 +643,10 @@ Minimum: Landlock ABI V1 (kernel 5.13+). Enhanced with higher ABIs when availabl
 Use the `landlock` crate (by the official Landlock LSM author) with
 `CompatLevel::BestEffort` for graceful degradation on older kernels.
 
-Landlock V6 (kernel 6.12+) is particularly valuable: it restricts abstract
-Unix socket access, preventing agents from reaching D-Bus, SSH agent, and
-other services even if environment variables are not stripped.
+Landlock V6 (kernel 6.12+) is required for full abstract-socket and signal
+isolation. Without V6, pathname socket isolation still works via runtime
+namespace allowlisting, but abstract Unix sockets and signal scoping cannot be
+fully enforced.
 
 **Runtime degradation warnings:** On kernels below the recommended minimum
 (6.12), the compositor logs a warning at startup listing which security
@@ -642,6 +658,10 @@ FUSE agent support is disabled entirely with a clear error message.
 Applied **per-agent process**, not to the compositor. Seccomp BPF cannot
 dereference pointer arguments (by design -- prevents TOCTOU), so filtering
 is based on direct integer syscall arguments:
+
+Seccomp programs are selected per agent capability profile (not one global BPF
+for all agents). Profiles at minimum: `read_only`, `workspace_write`,
+`tooling_online`, and explicit `admin`.
 
 - `NetworkAccess::None`: Block `socket()` and `socketpair()` for all domains.
   Also block: `ptrace`, `process_vm_readv`, `process_vm_writev`,
@@ -672,6 +692,9 @@ Before launching an agent process, the compositor strips:
 If an agent needs Wayland access (e.g., to spawn a GUI window), the compositor
 provides a restricted Wayland socket via `wp-security-context-v1` with the
 agent's allowed protocol set.
+
+Environment stripping is hygiene and leak reduction, not a primary isolation
+boundary. Security does not depend on environment variables being secret.
 
 **File descriptor hygiene for agent children:** Before applying Landlock and
 seccomp, agent child processes call `close_range(3, MAX, CLOSE_RANGE_UNSHARE)`
@@ -734,8 +757,8 @@ conversation history (lives on remote servers).
    implement it, provides a `restore_token` for exact state restoration
    (window placement, scroll position, document state). The compositor
    stores these tokens in the state file and sends them back on launch.
-   Currently supported by very few apps, but the protocol is the only
-   standardized Wayland session restore mechanism.
+   This protocol is currently experimental and compositor-specific in practice;
+   support is limited and must be treated as opportunistic.
 
 This is the same approach Niri uses. The heuristic is the primary path;
 the protocol is a bonus when available.
@@ -962,7 +985,7 @@ window-rule {
 
 // AI/agent configuration
 agents {
-    filesystem-mount "/desktop"
+    filesystem-mount "$XDG_RUNTIME_DIR/ai-os/desktop"  // "/desktop" optional compat bind-mount
     default-capabilities {
         read "/desktop/windows/*/title"
         read "/desktop/windows/*/app-id"
@@ -1059,8 +1082,11 @@ checkpoint, one audit log.
 ```
 
 **Transport:** stdio (for agents launched by compositor) + Unix socket at
-`$XDG_RUNTIME_DIR/ai-os/mcp.sock` (for externally-launched agents). MCP
-Unix socket uses the same PID-based agent identity as FUSE (`SO_PEERCRED`).
+`$XDG_RUNTIME_DIR/ai-os/mcp.sock` (reduced mode or compositor-managed broker).
+In full-scope mode, direct external same-user access to `mcp.sock` is not
+allowed; agents must be launched through the compositor/launcher so namespace
+and capability policy are applied first. MCP Unix socket uses the same
+PID-based agent identity as FUSE (`SO_PEERCRED`).
 
 **Implementation:** Custom JSON-RPC 2.0 server (~200-300 lines). The `rmcp`
 crate (official Rust MCP SDK) was rejected because it requires tokio -- an
@@ -1139,18 +1165,18 @@ agent conversation state, PTY management.
 Rather than intercepting the PTY (which is fragile and incompatible with
 how terminal emulators work), shell awareness uses passive detection:
 
-1. **OSC 7** (CWD reporting): Most shells emit `\e]7;file://hostname/path\a`
-   on directory change. The compositor reads this from the Wayland surface's
-   title updates (terminals pass OSC 7 through to the window title protocol).
-2. **OSC 133** (command boundaries): Shell integration sequences mark
-   prompt start/end and command start/end. Supported by foot, kitty, WezTerm.
-3. **`/proc/PID/cwd`** (fallback): For terminals without OSC 7, read the
-   working directory of the terminal's child process.
-4. **Shell plugins**: Users install a shell integration script (similar to
-   starship or atuin) that writes structured state. The shell plugin uses
-   OSC 7 (standard, no FUSE write needed -- the compositor reads it from
-   terminal title updates) or alternatively writes to a tmpfile that the
-   compositor's terminal integration reads via inotify.
+1. **Shell integration IPC (primary):** A shell hook publishes structured
+   state (cwd, current command, command phase) to a compositor-owned endpoint
+   (runtime socket or file) keyed by a compositor-issued per-terminal token
+   (not by guessed window ID).
+2. **Escape-sequence parsing (optional):** If the compositor owns the terminal
+   stream (custom terminal integration), parse OSC 7/OSC 133 directly from that
+   stream. Do not assume these appear in Wayland window titles.
+3. **`/proc/PID/cwd`** (fallback): For terminals without integration hooks,
+   read the working directory of the terminal's foreground child process.
+   This is best-effort and may be inaccurate under multiplexers/wrappers.
+4. **Window-title heuristics (last resort):** Parse human-readable command hints
+   from titles when present; treat as non-authoritative metadata only.
 
 **Terminal state exposed via FUSE:**
 
@@ -1306,15 +1332,18 @@ XDG compliance, desktop session environment, portal configuration.
 5. Ship `ai-os-session.target` as a systemd unit file:
    `[Unit] Description=ai-os compositor session / BindsTo=graphical-session.target`
 
-**Portal configuration:** Ship `ai-os.portal` file (installed to
-`/usr/share/xdg-desktop-portal/portals/`) mapping `XDG_CURRENT_DESKTOP=ai-os`
-to backends: `UseIn=ai-os`, `Interfaces=...;org.freedesktop.impl.portal.Screenshot;...`
-with `ai-os-portals.conf` for `~/.config/xdg-desktop-portal/`.
+**Portal configuration:** Ship compositor-specific portal descriptors
+(`ai-os-luminous.portal` and `ai-os-wlr.portal`) to
+`/usr/share/xdg-desktop-portal/portals/`, plus `ai-os-portals.conf` for
+`~/.config/xdg-desktop-portal/`. Runtime startup
+detects available screenshot/screencast backend in order: luminous first, wlr
+fallback, then disables those portal features with a warning if neither exists.
+RemoteDesktop is enabled only when luminous is available.
 
 **Required ecosystem tools (v1.0):**
 
-| Function      | Tool                                | Protocol                                                        |
-| ------------- | ----------------------------------- | --------------------------------------------------------------- |
+| Function      | Tool                                              | Protocol                                                        |
+| ------------- | ------------------------------------------------- | --------------------------------------------------------------- |
 | Terminal      | foot / alacritty                    | Wayland client                                                  |
 | Launcher      | fuzzel / wofi                       | Layer-shell                                                     |
 | Notifications | mako / dunst                        | Layer-shell + org.freedesktop.Notifications                     |
@@ -1327,27 +1356,27 @@ with `ai-os-portals.conf` for `~/.config/xdg-desktop-portal/`.
 | Night light   | wlsunset / gammastep                | wlr-gamma-control                                               |
 | Idle daemon   | swayidle / hypridle                 | ext-idle-notify                                                 |
 | XWayland      | xwayland-satellite                  | xdg_wm_base + viewporter                                        |
-| Portal        | xdg-desktop-portal-luminous         | D-Bus + ext-image-copy-capture                                  |
+| Portal        | xdg-desktop-portal-luminous + wlr fallback | D-Bus + ext-image-copy-capture / wlr-screencopy          |
 | Polkit agent  | polkit-gnome-agent / lxqt-policykit | D-Bus (org.freedesktop.PolicyKit1)                              |
 
 **xdg-desktop-portal support:**
 
-| Portal          | Priority | Backend                           |
-| --------------- | -------- | --------------------------------- |
-| Screenshot      | Required | xdg-desktop-portal-luminous       |
-| ScreenCast      | Required | PipeWire + ext-image-copy-capture |
-| FileChooser     | Required | xdg-desktop-portal-gtk            |
-| Settings        | Required | Native (dark mode, accent)        |
-| OpenURI         | Required | xdg-desktop-portal-gtk            |
-| Notification    | Required | xdg-desktop-portal-gtk            |
-| Inhibit         | Required | Native (idle/shutdown)            |
-| Background      | High     | xdg-desktop-portal-gtk            |
-| AppChooser      | Medium   | xdg-desktop-portal-gtk            |
-| Print           | Medium   | xdg-desktop-portal-gtk            |
-| Secret          | Medium   | xdg-desktop-portal-gtk            |
-| GlobalShortcuts | High     | Native (compositor implements)    |
-| RemoteDesktop   | Low      | xdg-desktop-portal-luminous       |
-| DynamicLauncher | Low      | xdg-desktop-portal-gtk            |
+| Portal          | Priority | Backend                                                            |
+| --------------- | -------- | ------------------------------------------------------------------ |
+| Screenshot      | Required | luminous preferred, fallback to wlr at runtime                     |
+| ScreenCast      | Required | PipeWire + luminous preferred, fallback to wlr at runtime          |
+| FileChooser     | Required | xdg-desktop-portal-gtk                                             |
+| Settings        | Required | Native (dark mode, accent)                                         |
+| OpenURI         | Required | xdg-desktop-portal-gtk                                             |
+| Notification    | Required | xdg-desktop-portal-gtk                                             |
+| Inhibit         | Required | Native (idle/shutdown)                                             |
+| Background      | High     | xdg-desktop-portal-gtk                                             |
+| AppChooser      | Medium   | xdg-desktop-portal-gtk                                             |
+| Print           | Medium   | xdg-desktop-portal-gtk                                             |
+| Secret          | Medium   | xdg-desktop-portal-gtk                                             |
+| GlobalShortcuts | High     | Native (compositor implements)                                     |
+| RemoteDesktop   | Low      | luminous only (disabled with warning if luminous unavailable)      |
+| DynamicLauncher | Low      | xdg-desktop-portal-gtk                                             |
 
 **Notification integration:**
 The compositor does NOT implement a notification daemon. Notifications are
@@ -1443,12 +1472,13 @@ text-only FUSE contract). The `mime-types` file lists all available types
 so agents can detect non-text content. A future `v2` FUSE schema may add
 base64-encoded binary clipboard access.
 
-**xdg-desktop-portal-luminous:**
-This is an existing third-party portal backend for wlroots-based compositors,
-replacing `xdg-desktop-portal-wlr` with support for both `wlr-screencopy`
-AND `ext-image-copy-capture-v1`. It provides Screenshot, ScreenCast, and
-RemoteDesktop portals. It is NOT our code -- it is an external dependency
-that users install, like waybar or mako.
+**Capture portal backends (luminous + wlr):**
+`xdg-desktop-portal-luminous` is a third-party backend that supports both
+`wlr-screencopy` and `ext-image-copy-capture-v1`, covering Screenshot,
+ScreenCast, and RemoteDesktop portals. `xdg-desktop-portal-wlr` is the
+fallback backend for Screenshot/ScreenCast when luminous is unavailable
+(RemoteDesktop remains disabled). Neither backend is our code;
+both are external runtime dependencies, like waybar or mako.
 
 ---
 
@@ -1875,8 +1905,9 @@ server is implemented in the `ai-os-compositor` binary (inline, not a
 separate crate). It is an event source on the compositor's calloop.
 
 **Security:** The IPC socket is restricted via filesystem permissions
-(mode `0600`) and Landlock rules exclude `$XDG_RUNTIME_DIR/ai-os/` from
-agent-accessible paths. Additionally, the compositor verifies `SO_PEERCRED`
+(mode `0600`) and runtime namespace exclusion (`ctl.sock` is not visible in
+agent namespaces). Landlock path exclusions are defense-in-depth only.
+Additionally, the compositor verifies `SO_PEERCRED`
 on each connection and rejects PIDs belonging to registered agents (agents
 must use FUSE, not IPC). This prevents agents from bypassing FUSE capability
 checks via the unrestricted IPC socket.
@@ -2127,14 +2158,14 @@ above for the complete list with rationale. Key resolutions:
 | ------------------------- | ------------------------------------------------------ | ----------------------------------------------------------------------------- |
 | KDL parser crate          | `knus` 3.3.1                                           | Maintained knuffel fork; derive macros; kdl-rs has no serde                   |
 | GUI toolkit for overlays  | Pangocairo + raw OpenGL                                | Niri's approach; no full toolkit needed for simple overlay                    |
-| MCP transport             | stdio + Unix socket (`mcp.sock`)                       | stdio for compositor-launched agents, socket for external                     |
+| MCP transport             | stdio + Unix socket (`mcp.sock`)                       | stdio primary; socket for reduced-mode external or compositor-managed broker   |
 | MCP Rust crate            | Custom JSON-RPC (~200 lines)                           | rmcp requires tokio; MCP tools-only server is trivial                         |
 | Clipboard history storage | rusqlite 0.38 (bundled-sqlcipher)                      | Encrypted at rest; wl-clipboard-rs for protocol integration                   |
-| Session restore           | Heuristic app_id matching + xx-session-management-v1   | Heuristic primary (works for all apps); protocol secondary (bonus)            |
+| Session restore           | Heuristic app_id matching + optional xx-session-management-v1 | Heuristic primary (works for all apps); secondary path is experimental/bonus |
 | Btrfs snapshots           | Deferred to agent layer                                | Compositor is wrong abstraction level for filesystem snapshots                |
 | Config include mechanism  | Custom `source` directive with glob                    | `glob` 0.3 for expansion; `notify` 7.0 for watching includes                  |
 | Oneshot channel           | `oneshot` 0.1.13 crate                                 | Purpose-built; no runtime; type-safe; recv_timeout for FUSE                   |
-| Event socket access       | Application-level (SO_PEERCRED, no Landlock carve-out) | Landlock doesn't control connect() on pathname sockets; SO_PEERCRED validates |
+| Event socket access       | Runtime namespace allowlist + SO_PEERCRED              | Pathname sockets bypass Landlock path checks; namespace is the primary boundary |
 | Audit log FUSE serving    | In-memory tail cache (last 64KB via ArcSwap)           | No disk I/O in FUSE handlers; preserves "everything is a file"                |
 | Workspace deactivation    | Switch to previous workspace (MRU); EINVAL if only ws  | Matches ext-workspace-v1 semantics; consistent with Sway/Niri                 |
 
@@ -2203,15 +2234,17 @@ ai-os/
 ### Packaging & Distribution
 
 **Binary layout:**
-- `ai-os` -- main compositor binary (single binary, FUSE is in-process)
+- `ai-os` -- main compositor binary
+- `ai-os-fused` -- FUSE daemon sidecar process (default in full-scope profile)
 - `ai-os-ctl` -- CLI control tool
 
 **Desktop entry:** `ai-os.desktop` installed to `/usr/share/wayland-sessions/`
 for display manager integration.
 
 **Minimum system requirements:**
-- Linux kernel >= 5.13 (Landlock V1). Recommended >= 6.12 (Landlock V6 for
-  full IPC scoping). `FUSE` kernel module loaded.
+- Linux kernel >= 6.12 for full-scope security profile (Landlock V6 abstract
+  socket + signal scoping). Kernels 5.13-6.11 run in reduced-security mode with
+  explicit warnings. `FUSE` kernel module loaded.
 - NVIDIA: driver >= 535, `nvidia-drm.modeset=1`
 - AMD/Intel: Mesa (any recent version)
 
@@ -2326,3 +2359,12 @@ The FUSE filesystem layout IS the API for agents. Versioning contract:
 |            | command. NVIDIA suspend/resume and direct-scanout toggle. Socket     |
 |            | paths in agent capabilities response (XDG_RUNTIME_DIR stripped).     |
 |            | Lid switch external-monitor awareness.                               |
+| 2026-02-17 | v7: Full-scope hardening alignment. Replaced contradictory socket     |
+|            | isolation claims with runtime-namespace allowlisting as primary.      |
+|            | Clarified Landlock V6 as required for full abstract-socket/signal     |
+|            | isolation. Updated policy HMAC model to persistent root key +         |
+|            | derived in-memory session key. Removed OSC-via-title assumption from  |
+|            | terminal model; shell IPC primary, /proc fallback, title heuristic    |
+|            | only. Reworded xx-session-management-v1 as experimental secondary.    |
+|            | Added portal backend runtime fallback (luminous -> wlr). Updated      |
+|            | packaging to split `ai-os-fused` sidecar for full-scope reliability.  |
